@@ -1,0 +1,15 @@
+[
+  {
+    "IndexName": "pattern-idx",
+    "VectorAttribute": {"AttributeName": "pattern"},
+    "Dimensions": 32,
+    "DistanceFunction": "EUCLIDEAN",
+    "SearchSchema": [
+      {"AttributeName": "site", "SearchSchemaElementType": "HASH"},
+      {"AttributeName": "day", "SearchSchemaElementType": "INLINE_FILTER"},
+      {"AttributeName": "epoch", "SearchSchemaElementType": "INLINE_FILTER"},
+      {"AttributeName": "device_id", "SearchSchemaElementType": "INLINE_FILTER"}
+    ],
+    "Projection": {"ProjectionType": "ALL"}
+  }
+]
