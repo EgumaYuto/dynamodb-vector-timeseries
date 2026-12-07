@@ -2,3 +2,10 @@ __pycache__/
 .venv/
 q.json
 .env
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+crash.log
