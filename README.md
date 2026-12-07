@@ -13,8 +13,10 @@
 
 ```sh
 cp .env.example .env   # 自分のプロファイルとリージョンを書く（.env は commit しない）
-set -a; source .env; set +a
+set -a; source .env; set +a   # Terraform と aws コマンド用
 ```
+
+`load.py` と `search.py` は `.env` を自動で読む（すでに設定されている環境変数が優先）。
 
 | 変数 | 内容 |
 | --- | --- |

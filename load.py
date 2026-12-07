@@ -9,9 +9,10 @@ import json
 import os
 import math
 import random
-import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+
+from ddb import aws
 
 # 認証情報とリージョンは AWS CLI の環境変数（AWS_PROFILE, AWS_REGION など）から読む
 TABLE = os.environ.get("TABLE_NAME", "sensor-timeseries")
@@ -76,11 +77,7 @@ def items():
 def write(batch):
     req = json.dumps({TABLE: [{"PutRequest": {"Item": it}} for it in batch]})
     while True:
-        out = subprocess.run(
-            ["aws", "dynamodb", "batch-write-item",
-             "--request-items", req, "--output", "json"],
-            check=True, capture_output=True, text=True).stdout
-        left = json.loads(out).get("UnprocessedItems", {})
+        left = aws("batch-write-item", "--request-items", req).get("UnprocessedItems", {})
         if not left:
             return
         req = json.dumps(left)

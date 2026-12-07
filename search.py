@@ -11,20 +11,15 @@
 import argparse
 import json
 import os
-import subprocess
 from datetime import datetime, timedelta, timezone
+
+from ddb import aws
 
 # 認証情報とリージョンは AWS CLI の環境変数（AWS_PROFILE, AWS_REGION など）から読む
 TABLE = os.environ.get("TABLE_NAME", "sensor-timeseries")
 INDEX = "pattern-idx"
 JST = timezone(timedelta(hours=9))
 SITE_OF = {"tk": "tokyo-plant", "os": "osaka-plant"}
-
-
-def aws(*args):
-    out = subprocess.run(["aws", "dynamodb", *args, "--output", "json"],
-                         check=True, capture_output=True, text=True).stdout
-    return json.loads(out)
 
 
 def to_epoch(s):

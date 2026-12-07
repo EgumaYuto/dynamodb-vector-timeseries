@@ -1,0 +1,4 @@
+# ディレクトリに入ると .env（AWS_PROFILE, AWS_REGION, TABLE_NAME）を環境変数として読み込む。
+# .env は commit しない（.env.example をコピーして作る）。
+[env]
+_.file = ".env"
