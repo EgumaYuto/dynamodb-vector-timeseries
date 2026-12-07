@@ -145,6 +145,48 @@ xychart-beta
 - このデモ（1 KB）なら `site` 1 つあたり約 1 万件/s。上限は値の数に比例して増える
 - インデックスへの書き込みが詰まったときに、テーブルへの書き込みもスロットリングされるかは、ドキュメントに書かれていない
 
+### オンデマンドでの注意点
+
+ベクトルインデックスはオンデマンドのテーブルでしか使えない。オンデマンドであること自体は問題ではないが、運用で気をつける点がある。
+
+**プロビジョンドには切り替えられない。** ベクトルインデックスのあるテーブルを切り替えようとすると拒否される（一時テーブルで確認）。キャパシティを先に買って単価を下げることはできない。
+
+```
+ValidationException: Vector indexes are only supported for PAY_PER_REQUEST tables
+```
+
+**`VectorWriteRequestBytes` そのものに上限は付けられない。** 上限を設定する仕組みは API にもドキュメントにもない。ただ、インデックスへの書き込みはテーブルへの書き込みから生まれるので、テーブルの `MaxWriteRequestUnits` が間接的に効く。上限を 10 WRU/秒にして書き込みを集中させると、次のように拒否された。拒否された書き込みはテーブルにもインデックスにも書かれない。
+
+```
+ThrottlingException: Throughput exceeds the maximum OnDemandThroughput configured on table or index
+reason: TableWriteMaxOnDemandThroughputExceeded
+```
+
+ただし上限ちょうどでは止まらない。10 WRU/秒の上限でも、約 3,850 WCU（13 秒分）が通ってから拒否が始まった。使わなかった分を貯めておくバーストのためで、短時間の費用の歯止めとしては緩い。
+
+```mermaid
+flowchart LR
+    A["書き込み"] --> B{"テーブルの MaxWriteRequestUnits<br/>（バーストあり）を超えた？"}
+    B -- 超えた --> X["ThrottlingException<br/>テーブルにもインデックスにも書かれない"]
+    B -- 超えない --> T["テーブルに書く（WCU）"]
+    T -.->|非同期| I["インデックスに書く（VectorWriteRequestBytes）<br/>パーティションキーの値ごとに 10 MB/s"]
+    I -.->|超えたとき| U["どうなるか未記載・未確認"]
+```
+
+テーブルの上限からインデックスの量を見積もる目安は「1 WRU あたり、インデックスの数 × 約 1 KB」。インデックスが 4 つのテーブルで、22 WCU の書き込みがインデックスに計 50,612 バイトを書いた（1 WCU あたり約 2.3 KB）。
+
+**インデックスのスループットは固定で、徐々に伸びるとは書かれていない。**
+
+- 上限は、インデックスのパーティションキーの値ごとに書き込み 10 MB/s。テーブルのオンデマンドのように負荷に合わせて伸びるとは書かれておらず、超える場合はサポートへの申請が必要
+- 超えたときにどうなるか（エラーになるのか、反映が遅れるだけか、テーブルへの書き込みも止まるのか）は書かれていない。CLI では 10 MB/s まで負荷をかけられず、確認できていない
+- インデックスへの反映は非同期で、書き込みが成功してから検索に出るまでに遅れがある。遅れを示すメトリクスは見当たらない。低い負荷では 0.5 秒未満だったが、高い負荷では未確認
+- 書き込みが集中する時間帯があるなら、パーティションキーの値を分けて、値 1 つあたりの量を 10 MB/s より十分小さくしておく
+
+**費用の見張りは自分で用意する。**
+
+- CloudWatch の `VectorWriteRequestBytes`（`TableName`・`VectorIndexName` ごと）にアラームを付けるか、AWS Budgets を使う
+- 削除にも書き込みと同じだけかかるので、TTL や一括の削除で急に増えて見えることがある
+
 ### 設計の指針
 
 - 次元は精度が足りる範囲で小さく（書き込み・検索・ストレージのすべてに効く。作成後は変えられない）
@@ -158,5 +200,10 @@ xychart-beta
 - [Amazon DynamoDB Pricing](https://aws.amazon.com/dynamodb/pricing/)
 - [Monitoring vector index capacity](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/VectorSearchMonitoring.html)
 - [Best practices for vector indexes](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/VectorSearchBestPractices.html)
+- [Using vector indexes in DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/VectorSearch.html)
+- [Vector index requirements](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/VectorSearch.Requirements.html)
+- [Vector index data sync](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/VectorSearchDataSync.html)
+- [Quotas in Amazon DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ServiceQuotas.html)
+- [Understanding DynamoDB warm throughput](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/warm-throughput.html)
 - [Build semantic search with native vector support in Amazon DynamoDB](https://aws.amazon.com/blogs/database/build-semantic-search-with-native-vector-support-in-amazon-dynamodb/)
 - [hashicorp/terraform-provider-aws#49350](https://github.com/hashicorp/terraform-provider-aws/issues/49350)（hashicorp/aws provider がベクトルインデックスに未対応）
