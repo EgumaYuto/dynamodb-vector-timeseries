@@ -1,0 +1,119 @@
+# DynamoDB Vector Search を時系列データで試したメモ
+
+2026-12-07 に、このリポジトリのデモ（`sensor-timeseries`、ap-northeast-1）と計測用の一時テーブルで試した結果。
+
+## 1. 基本の動き
+
+- ベクトルは数値のリスト（`{"L":[{"N":"0.1"},...]}`）でそのまま書ける
+- SearchSchema に使う属性（HASH・INLINE_FILTER）も `AttributeDefinitions` に書く必要がある。書かないと `ValidationException: One element in SearchSchema is not defined in attribute definitions`
+- `SearchVectors` の Score は距離（EUCLIDEAN では小さいほど近い。自分自身は 0.0）
+- 時系列の波形（32 分の窓）で検索すると、上位は同じ種類の異常（スパイクならスパイク）で埋まる。別の工場（`site`）に対しても同じ形を見つけられる
+
+## 2. SearchSchema はいつからあるか
+
+botocore の DynamoDB の API 定義の履歴を見ると、`SearchSchema`・`SearchVectors`・`VectorIndexes` は 2026-08-04 の版で同時に現れる（2026-03-20 の版にはない）。ベクトル検索の発表（2026-08-05）と同時に入った概念で、役割は `HASH`（インデックスを分けるキー。検索のたびに必須）と `INLINE_FILTER`（ストレージ層での絞り込み）の 2 つ。
+
+## 3. 時間の範囲で絞る
+
+- `epoch >= :a AND epoch < :b`、`BETWEEN` が動く
+- ただし API の説明（CLI のヘルプ）は最新の版（2026-11-04）でも「HASH と INLINE_FILTER は `=` のみ」のまま。11 月の範囲条件の追加に説明が追いついていない
+
+## 4. 件数（TopK）と取りこぼし
+
+- 件数を決めるのは `TopK`（必須、1〜100）だけ。`Limit` も `LastEvaluatedKey` もなく、**1 回で最大 100 件、ページングできない**。101 は `ValidationException`
+- 絞り込みは上位 k 件を選ぶ前にかかる。範囲内に k 件以上あれば、毎回ちょうど k 件が返る
+- **範囲が狭い（対象が少ない）と、範囲内の全件は返らず、回ごとに件数が変わる**
+
+同じ検索を 6 回ずつ（`site = tokyo-plant` + 時間の範囲、`TopK = 100`）。
+
+| 範囲（範囲内の件数） | 返った件数 |
+| --- | --- |
+| 1 時間（9 件） | 9, 0, 4, 4, 9, 4 |
+| 6 時間（39 件） | 35, 36, 36, 39, 39, 35 |
+| 24 時間（147 件） | 100（毎回） |
+| 範囲なし（1,008 件）、TopK = 10 | 10（毎回） |
+
+近似最近傍探索（グラフをたどる）なので、強く絞るとたどった中に条件を満たすものが残らないのだと思われる。1 時間の件数が 0・4・9 の 3 通りに分かれたのは 3 つのレプリカの違いかもしれない（推測）。
+
+使い分け：
+
+- 「この期間のデータを全部」→ ふつうの `Query`（`device_id` + `ts` の範囲）。正確で、Limit もページングもある
+- 「この期間で似ている上位 k 件」→ ベクトル検索。ただし絞り込みが強いと取りこぼす
+
+## 5. インデックスの書き込み負荷
+
+### 単位
+
+- インデックスへの書き込みは、テーブルの WCU とは別に **`VectorWriteRequestBytes`**（バイト単位）で計上される。`ReturnConsumedCapacity = INDEXES` で、インデックスごとに返る
+- CloudWatch のメトリクスも `VectorWriteRequestBytes`（ディメンションは `TableName`, `VectorIndexName`）
+- 最小 1 KB。32 次元のアイテムは 1,024 バイトだった
+
+### 実測（計測用の一時テーブル）
+
+| 書き込み | テーブル WCU | インデックスのバイト数 |
+| --- | --- | --- |
+| 256 次元 | 2 | 1,033（KEYS_ONLY）／ 1,033（ALL） |
+| 256 次元 + 3 KB の属性 | 4 | 1,033（KEYS_ONLY）／ **4,037（ALL）** |
+| 1,024 次元 | 5 | 4,106 |
+| 4,096 次元 | 17 | 16,394 |
+| 3 つのベクトルを 1 アイテムに | 22 | 256 次元の ALL のインデックスが **29,079**（ほかのベクトルまで投影される） |
+| インデックスの HASH 属性なし（4,096 次元） | 17 | **0**（インデックスに入らない） |
+
+更新と削除（256 次元 + 3 KB の属性のアイテム）：
+
+| 操作 | インデックスのバイト数 |
+| --- | --- |
+| ベクトル以外の属性を追加 | ALL のインデックスだけ 4,043（アイテム全体を書き直す）。KEYS_ONLY は 0 |
+| 同じ値で上書き | 0 |
+| ベクトルを更新 | KEYS_ONLY 1,033、ALL 4,043 |
+| INLINE_FILTER の属性を追加 | ALL 4,046 |
+| 削除 | **書き込みと同じだけかかる**（3 つのインデックスで計 50,612） |
+
+わかったこと：
+
+- ベクトル部分は **float32（1 次元 4 バイト）+ キー**。256 次元 = 1,024 + 9、4,096 次元 = 16,384 + 10。テーブル側はベクトルを数値のリストで持つので、テーブルの WCU のほうが大きい（4,096 次元で 17 WCU）
+- **投影が ALL だと、投影される属性のどれかが変わるたびにアイテム全体がインデックスに書き直される**。KEYS_ONLY ならベクトル（と SearchSchema の属性）が変わったときだけ
+- **削除にも書き込みと同じ料金がかかる**。TTL で消える場合にどうなるかは未確認
+- HASH の属性がないアイテムはインデックスに入らず、無料（sparse index）。「異常の窓だけ `site` を付けてインデックスに入れる」といった設計で削れる
+- 書いてから検索に出るまでは、CLI 1 回（約 0.5 秒）より短かった（5 回とも、書いた直後の 1 回目の検索で見つかった）
+
+### 料金（東京、AWS Pricing API で取得）
+
+| 項目 | 単価 |
+| --- | --- |
+| ベクトルの書き込み（`VectorWriteRequest`） | $0.59488 / GB |
+| ベクトルの一括投入（`VectorStandardBulkPut`） | $0.3432 / GB |
+| ベクトルの検索（`VectorSearch`） | $0.00228 / GB |
+| テーブルの書き込み（オンデマンド） | $0.715 / 100 万 WRU |
+| ストレージ | $0.285 / GB-月（テーブルと同じ。最初の 25 GB は無料） |
+
+1 KB あたりで比べると、テーブルの書き込み（1 WRU = 1 KB）が約 $0.75/GB なので、ベクトルインデックスへの書き込みは **GSI を 1 つ足すのより少し安い程度**。
+
+### 試算（1,000 台が 1 分ごとに 1 窓を書く = 月 4,320 万件、ストレージは除く）
+
+| 設計 | ベクトルの書き込み | テーブルの書き込み | 合計/月 |
+| --- | --- | --- | --- |
+| このデモ（32 次元、1 KB 未満のアイテム） | 1 KB × 4,320 万 ≈ 41 GiB → 約 $25 | 1 WRU × 4,320 万 → 約 $31 | 約 $56 |
+| 1,024 次元（テキストの埋め込みなど） | 4.1 KB × 4,320 万 ≈ 165 GiB → 約 $98 | 5 WRU × 4,320 万 → 約 $154 | 約 $252 |
+
+### スループットの上限（ドキュメント）
+
+- インデックスのパーティションキーの値ごとに、書き込み 10 MB/s、検索 1 GB/s
+- このデモ（1 KB）なら `site` 1 つあたり約 1 万件/s。上限は値の数に比例して増える
+- インデックスへの書き込みが詰まったときに、テーブルへの書き込みもスロットリングされるかは、ドキュメントに書かれていない
+
+### 設計の指針
+
+- 次元は精度が足りる範囲で小さく（書き込み・検索・ストレージのすべてに効く。作成後は変えられない）
+- 投影は必要な属性だけ。特に、**よく更新される属性や、ほかのベクトルを ALL で投影しない**
+- 検索結果に要らない属性は、`GetItem` / `BatchGetItem` でテーブルから取る
+- インデックスに入れる必要がないアイテムには HASH の属性を付けない
+- 大量の初期投入は Bulk PutItem のほうが単価が安い（Standard のティアのみ）
+
+## 参考
+
+- [Amazon DynamoDB Pricing](https://aws.amazon.com/dynamodb/pricing/)
+- [Monitoring vector index capacity](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/VectorSearchMonitoring.html)
+- [Best practices for vector indexes](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/VectorSearchBestPractices.html)
+- [Build semantic search with native vector support in Amazon DynamoDB](https://aws.amazon.com/blogs/database/build-semantic-search-with-native-vector-support-in-amazon-dynamodb/)
+- [hashicorp/terraform-provider-aws#49350](https://github.com/hashicorp/terraform-provider-aws/issues/49350)（hashicorp/aws provider がベクトルインデックスに未対応）
