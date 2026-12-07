@@ -40,6 +40,24 @@ botocore の DynamoDB の API 定義の履歴を見ると、`SearchSchema`・`Se
 - 「この期間のデータを全部」→ ふつうの `Query`（`device_id` + `ts` の範囲）。正確で、Limit もページングもある
 - 「この期間で似ている上位 k 件」→ ベクトル検索。ただし絞り込みが強いと取りこぼす
 
+### TopK の上限 100 を確かめる
+
+`site = tokyo-plant`（1,008 件）で TopK を変えて実行。
+
+| TopK | 結果 |
+| --- | --- |
+| 0 | CLI/SDK 側で拒否（`ParamValidation`: valid min value: 1） |
+| 1 / 50 / 99 | 毎回ちょうどその件数 |
+| 100 | 100 件（13 回中 12 回）。1 回だけ 0 件が返った（再現せず） |
+| 101 / 200 / 1000 | `ValidationException: Provided TopK value '101' is out of valid range. The value must be between 1 and 100 inclusive` |
+
+- 上限 100 は CLI/SDK のモデルには書かれておらず（`min: 1` だけ）、**サーバー側のチェック**。Quotas のページでは「Maximum TopK per SearchVectors request: 100、引き上げ不可」
+- TopK の範囲チェックはベクトルの形式チェックより先に行われる（ベクトルが不正でも 101 なら TopK のエラーが返る）
+- レスポンスは `SearchResults` と `ConsumedCapacity` だけ。続きを取るトークンはないので、**101 件目以降は取れない**。条件を変えて（時間の範囲を分けるなど）複数回検索するしかない
+- 料金のもとになる `VectorSearchRequestBytes` は返す件数に比例して増える（`device_id` だけ射影して TopK 1: 1,448 / 50: 約 8,780 / 100: 約 16,280 バイト。最低 1 KB）
+- `ProjectionType: ALL` のまま TopK 100 で全属性を返すと、レスポンスは約 77 KB（32 次元・小さいアイテム）。大きいアイテムだとレスポンスサイズの上限に近づくので、射影を絞る
+- 範囲内が 100 件未満なら TopK 100 でも全件は返らない（`device_id` + `day` で 48 件 → 44〜46 件）
+
 ## 5. インデックスの書き込み負荷
 
 ### 単位
@@ -204,6 +222,8 @@ flowchart LR
 - [Vector index requirements](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/VectorSearch.Requirements.html)
 - [Vector index data sync](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/VectorSearchDataSync.html)
 - [Quotas in Amazon DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ServiceQuotas.html)
+- [SearchVectors API Reference](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_SearchVectors.html)
+- [Troubleshooting vector search](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/VectorSearchTroubleshooting.html)
 - [Understanding DynamoDB warm throughput](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/warm-throughput.html)
 - [Build semantic search with native vector support in Amazon DynamoDB](https://aws.amazon.com/blogs/database/build-semantic-search-with-native-vector-support-in-amazon-dynamodb/)
 - [hashicorp/terraform-provider-aws#49350](https://github.com/hashicorp/terraform-provider-aws/issues/49350)（hashicorp/aws provider がベクトルインデックスに未対応）
